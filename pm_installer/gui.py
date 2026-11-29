@@ -18,6 +18,7 @@ from .errors import CancelledError, InstallerError
 from .firmware import describe_targets, detect, env_cfw_name
 from . import cache, updater
 from .httpfallback import default_session
+from .web import WebServer
 from . import __version__
 from . import manager as mgr
 from . import space
@@ -84,7 +85,7 @@ class MessageScreen(Screen):
 
 
 class MainMenu(Screen):
-    ITEMS = ["Облака", "Установленные порты", "Настройки", "Проверка сети", "Пути установки", "Обновление", "Выход"]
+    ITEMS = ["Облака", "Установленные порты", "Настройки", "Проверка сети", "Пути установки", "Веб-интерфейс", "Обновление", "Выход"]
 
     def __init__(self):
         self.sel = 0
@@ -114,6 +115,8 @@ class MainMenu(Screen):
             elif self.sel == 4:
                 gui.push(PathsScreen())
             elif self.sel == 5:
+                gui.push(WebScreen(gui))
+            elif self.sel == 6:
                 gui.push(UpdateScreen(gui))
             else:
                 gui.running = False
@@ -264,6 +267,47 @@ class TextInput(Screen):
             gui.key_cap(20 + c * (sw + 4), top + len(self.CHARS) * (ch + 4), sw, ch, name,
                         (self.r, self.c) == (len(self.CHARS), c))
         gui.footer("A ввод  X удалить  Y регистр  Start готово  B отмена")
+
+
+class WebScreen(Screen):
+    """Веб-интерфейс: адрес и PIN для входа с телефона; A — включить/выключить."""
+
+    def __init__(self, gui: "Gui"):
+        self.error = ""
+        if gui.web is None:
+            gui.web = WebServer(gui.settings, gui.store, gui.profiles, gui.root)
+
+    def handle(self, act, gui):
+        if act == "back":
+            gui.pop()
+        elif act == "ok":
+            self.error = ""
+            try:
+                gui.web.stop() if gui.web.running else gui.web.start()
+            except InstallerError as e:
+                self.error = str(e)
+
+    def draw(self, gui):
+        w = gui.web
+        gui.header("Веб-интерфейс")
+        if not w.running:
+            gui.text("Выключен.", 20, 70)
+            for i, line in enumerate(gui.wrap("Включите и откройте адрес с телефона или ПК (консоль и устройство "
+                                              "должны быть в одной Wi-Fi сети) — там можно добавлять, менять и "
+                                              "проверять облака.", gui.f_s, W - 40)):
+                gui.text(line, 20, 110 + 22 * i, gui.f_s, DIM)
+            gui.footer("A — включить   B — назад")
+        else:
+            url = w.url()
+            gui.text("Включён. Откройте в браузере:", 20, 66, color=OKC)
+            gui.text(url or "Нет сети Wi-Fi — адрес неизвестен", 20, 104, color=ACC if url else ERR, maxw=W - 40)
+            gui.text("PIN для входа:", 20, 160)
+            gui.text(w.pin, 20, 192, color=WARN)
+            gui.text("Пока открыт экран или приложение — сервер работает; он доступен всем в этой Wi-Fi сети, "
+                     "защита — PIN.", 20, 262, gui.f_s, DIM, maxw=W - 40)
+            gui.footer("A — выключить   B — назад (сервер продолжит работать)")
+        if self.error:
+            gui.text(self.error, 20, 300, gui.f_s, ERR, maxw=W - 40)
 
 
 class UpdateScreen(Screen):
@@ -1028,6 +1072,7 @@ class Gui:
         self.be = backend
         self.cfw = env_cfw_name(root)
         self.f_s, self.f_m, self.f_l = backend.load_fonts(font_path or find_font(), (16, 20, 28))
+        self.web = None                       # WebServer, создаётся при первом открытии экрана
         self.history = History(Path(getattr(store, 'home', '.')) / 'installed.json')
         self.stack: List[Screen] = [MainMenu()]
         self.stack[0].on_show(self)
@@ -1074,6 +1119,8 @@ class Gui:
                 self.step()
                 self.be.delay(33)
         finally:
+            if self.web is not None:
+                self.web.stop()
             for scr in self.stack:             # даём рабочему потоку убрать временные файлы
                 t = getattr(scr, "thread", None)
                 if t is not None and t.is_alive():
