@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from . import cache, portinfo, space
+from .urls import mask_url
 from .archives import extract, uncompressed_size
 from .manager import format_size
 from .clouds import CloudProvider, RemoteDir, RemoteFile, get_provider, normalize_url
@@ -119,7 +120,7 @@ class PortInstaller:
     def list_remote(self, url: Optional[str] = None) -> Tuple[CloudProvider, List[RemoteFile]]:
         url = normalize_url(self.settings.url if url is None else url)
         provider = get_provider(url, self.settings.cloud, self.session)
-        log.info("Облако: %s, ссылка: %s", provider.key, url)
+        log.info("Облако: %s, ссылка: %s", provider.key, mask_url(url))
         self._progress("list", -1, "Чтение ссылки…")
         files = [f for f in provider.list_files(url) if not f.name or is_archive_name(f.name)]
         if not files:
@@ -130,7 +131,7 @@ class PortInstaller:
         """Одна папка облака: (провайдер, подпапки, архивы). Для корня без содержимого — ошибка."""
         url = normalize_url(self.settings.url if url is None else url)
         provider = get_provider(url, self.settings.cloud, self.session)
-        log.info("Облако: %s, ссылка: %s, папка: %s", provider.key, url, path or "/")
+        log.info("Облако: %s, ссылка: %s, папка: %s", provider.key, mask_url(url), path or "/")
         dirs, files = provider.list_dir(url, path, prefix)
         files = [f for f in files if not f.name or is_archive_name(f.name)]
         if path is None and not files and not dirs:

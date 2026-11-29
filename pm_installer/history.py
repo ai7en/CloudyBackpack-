@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from .urls import mask_url
+
 log = logging.getLogger("pm_installer.history")
 
 
@@ -51,7 +53,7 @@ class History:
         """Запоминает установленный файл облака и имена поставленных скриптов/папок."""
         if not source or not names:
             return
-        entry = {"url": source.get("url", ""), "cloud": source.get("name") or "", "file": display_name(rf),
+        entry = {"url": mask_url(source.get("url", "")), "cloud": source.get("name") or "", "file": display_name(rf),
                  "size": rf.size, "md5": rf.meta.get("md5"), "modified": rf.meta.get("modified"),
                  "date": time.strftime("%Y-%m-%d %H:%M"), "ports": sorted(set(names))}
         with self._lock:
@@ -74,7 +76,7 @@ class History:
     # ---- чтение
     def status(self, url: str, rf) -> str:
         """new — не устанавливали, same — актуален, changed — в облаке файл изменился."""
-        key = (url, display_name(rf))
+        key = (mask_url(url), display_name(rf))
         with self._lock:
             old = next((e for e in self._load() if (e["url"], e.get("file", "")) == key), None)
         if old is None:

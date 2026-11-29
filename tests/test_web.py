@@ -164,3 +164,31 @@ class WebScreenTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WebUpdateTests(WebTests):
+    def test_update_source_and_actions(self):
+        from pm_installer import updater
+        from pm_installer.updater import UpdateInfo
+        self.login()
+        self.assertEqual(self.api("PUT", "/api/settings", {"update_url": "o/r"})[0], 200)
+        self.assertEqual(self.st.update_url, "o/r")
+        self.assertEqual(self.api("PUT", "/api/settings", {"update_url": "ftp://bad"})[0], 400)
+        self.assertIn("GitHub o/r", self.api("GET", "/api/state")[1]["update_source"])
+        newer = UpdateInfo("99.0.0", "u", "s", "заметки")
+        with mock.patch.object(updater, "check", return_value=newer), \
+                mock.patch.object(updater, "run_update", return_value=["a", "b"]) as ru:
+            _, j = self.api("POST", "/api/update", {})
+            self.assertEqual((j["ok"], j["newer"], j["latest"], j["notes"]), (True, True, "99.0.0", "заметки"))
+            ru.assert_not_called()
+            _, j = self.api("POST", "/api/update", {"apply": True})
+            self.assertEqual((j["applied"], j["files"]), (True, 2))
+        with mock.patch.object(updater, "check", side_effect=InvalidLinkError("нет сети")):
+            self.assertEqual(self.api("POST", "/api/update", {})[1], {"ok": False, "error": "нет сети"})
+
+    def test_masked_url_in_state(self):
+        self.login()
+        self.api("POST", "/api/clouds", {"url": "smb://bob:secret@h/s", "cloud": "smb"})
+        c = self.api("GET", "/api/state")[1]["clouds"][0]
+        self.assertEqual(c["shown"], "smb://bob:***@h/s")
+        self.assertIn("secret", c["url"], "полная ссылка нужна для редактирования")

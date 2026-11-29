@@ -15,9 +15,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import List, Optional
 from urllib.parse import parse_qs
 
-from . import __version__
+from . import __version__, updater
 from .clouds import available_providers
 from .errors import InstallerError
+from .urls import mask_url
 from .settings import CONFLICT_POLICIES, cloud_title
 
 log = logging.getLogger("pm_installer.web")
@@ -118,10 +119,11 @@ class WebServer:
             st = self.settings
             return {
                 "version": __version__,
-                "clouds": [dict(c, title=cloud_title(c)) for c in st.clouds],
+                "clouds": [dict(c, title=cloud_title(c), shown=mask_url(c["url"])) for c in st.clouds],
                 "types": [["auto", "Авто"]] + [[k, v] for k, v in available_providers()],
                 "settings": {"firmware": st.firmware, "conflict_policy": st.conflict_policy,
-                             "keep_downloads": st.keep_downloads},
+                             "keep_downloads": st.keep_downloads, "update_url": st.update_url},
+                "update_source": updater.source_label(st.update_url),
                 "firmwares": [["auto", "Авто"]] + [[k, p.label] for k, p in self.profiles.items()],
                 "policies": list(CONFLICT_POLICIES),
             }
@@ -189,11 +191,34 @@ class WebServer:
                 st.conflict_policy = d["conflict_policy"]
             if "keep_downloads" in d:
                 st.keep_downloads = bool(d["keep_downloads"])
+            if "update_url" in d:
+                u = str(d["update_url"] or "").strip()
+                if u and not updater.github_repo(u) and not u.startswith(("http://", "https://")):
+                    raise WebError("Источник обновлений: «владелец/репозиторий», ссылка на GitHub или https-адрес VERSION.json.")
+                st.update_url = u
             if "firmware" in d:
                 if d["firmware"] != "auto" and d["firmware"] not in self.profiles:
                     raise WebError("Неизвестная прошивка.")
                 st.firmware = d["firmware"]
             self._save()
+
+    def check_update(self, apply: bool = False) -> dict:
+        from .httpfallback import default_session
+        try:
+            info = updater.check(default_session(), self.settings.update_url)
+            out = {"ok": True, "current": __version__, "latest": info.version, "newer": info.newer,
+                   "notes": info.notes, "source": updater.source_label(self.settings.update_url)}
+            if apply:
+                if not info.newer:
+                    return dict(out, applied=False)
+                files = updater.run_update(default_session(), info, self.store.home / "backup")
+                return dict(out, applied=True, files=len(files))
+            return out
+        except InstallerError as e:
+            return {"ok": False, "error": str(e)}
+        except Exception as e:  # noqa: BLE001
+            log.exception("Обновление")
+            return {"ok": False, "error": f"Непредвиденная ошибка: {e}"}
 
     def check_cloud(self, d: dict) -> dict:
         """Проверка ссылки: читает корень папки облака, ничего не скачивая."""
@@ -300,6 +325,8 @@ class _Handler(BaseHTTPRequestHandler):
                 app.add_cloud(data)
             elif parts == ["api", "check"] and method == "POST":
                 return self._json(app.check_cloud(data))
+            elif parts == ["api", "update"] and method == "POST":
+                return self._json(app.check_update(bool(data.get("apply"))))
             elif parts == ["api", "settings"] and method == "PUT":
                 app.update_settings(data)
             elif len(parts) == 3 and parts[:2] == ["api", "clouds"] and method == "PUT":
@@ -366,6 +393,21 @@ label{font-size:14px;color:var(--dim)}.msg{min-height:20px;font-size:14px}.ok{co
 <label>Тип облака</label><select id="ftype"></select>
 <div class="row"><button id="fsave">Добавить</button><button class="g" id="fcheck">Проверить ссылку</button>
 <button class="g" id="fcancel" hidden>Отмена</button></div><div class="msg" id="fmsg"></div></div>
+<div class="card"><h2>Обновление программы</h2>
+<div class="dim" id="usrc"></div>
+<label>Источник (пусто — репозиторий проекта; или «владелец/репозиторий» GitHub, или адрес VERSION.json)</label>
+<input id="uurl" placeholder="ai7en/CloudyBackpack-" autocapitalize="off" autocorrect="off">
+<div class="row"><button class="g" id="ucheck">Проверить обновление</button><button id="uapply" hidden>Установить</button></div>
+<div class="msg" id="umsg"></div></div>
+<div class="card"><h2>Подключение по SMB / FTP</h2>
+<label>Протокол</label><select id="bproto"><option value="smb">SMB (сетевая папка)</option><option value="ftp">FTP</option></select>
+<label>Адрес сервера (IP или имя) и порт, если нестандартный</label>
+<div class="row"><input id="bhost" style="flex:3" placeholder="192.168.1.10" autocapitalize="off"><input id="bport" style="flex:1" placeholder="порт"></div>
+<label>Логин и пароль (можно пусто — гость/anonymous)</label>
+<div class="row"><input id="buser" style="flex:1" autocapitalize="off" autocomplete="off"><input id="bpass" style="flex:1" type="password" autocomplete="new-password"></div>
+<label>SMB: шара и папка (games/ports) · FTP: путь (/ports)</label><input id="bpath" autocapitalize="off">
+<div class="row"><button class="g" id="bbuild">Подставить в форму добавления</button></div>
+<div class="dim">Пароль сохраняется в settings.json открытым текстом (на экране и в журнале скрывается).</div></div>
 <div class="card"><h2>Настройки</h2>
 <label>Прошивка</label><select id="sfw"></select>
 <label>При конфликте имён</label><select id="spol"></select>
@@ -383,7 +425,7 @@ function render(){$("ver").textContent="v"+S.version;const L=$("list");L.innerHT
  if(!S.clouds.length){L.innerHTML='<div class="card dim">Облаков пока нет — добавьте первое ниже.</div>'}
  S.clouds.forEach((c,i)=>{const d=document.createElement("div");d.className="card";
   const t=document.createElement("div");t.className="t";t.textContent=c.title;
-  const u=document.createElement("div");u.className="dim";u.textContent=(c.cloud=="auto"?"Авто":(S.types.find(x=>x[0]==c.cloud)||[0,c.cloud])[1])+" · "+c.url;
+  const u=document.createElement("div");u.className="dim";u.textContent=(c.cloud=="auto"?"Авто":(S.types.find(x=>x[0]==c.cloud)||[0,c.cloud])[1])+" · "+c.shown;
   const r=document.createElement("div");r.className="row";r.style.marginTop="10px";
   r.append(btn("Проверить","g",()=>check(c,"msg")),btn("Изменить","g",()=>startEdit(i)),btn("↑","g",()=>act("POST","/api/clouds/"+i+"/up")),
    btn("↓","g",()=>act("POST","/api/clouds/"+i+"/down")),Object.assign(document.createElement("span"),{className:"sp"}),
@@ -391,7 +433,7 @@ function render(){$("ver").textContent="v"+S.version;const L=$("list");L.innerHT
   d.append(t,u,r);L.appendChild(d)});
  opt($("ftype"),S.types,edit!=null?S.clouds[edit].cloud:"auto");
  opt($("sfw"),S.firmwares,S.settings.firmware);opt($("spol"),S.policies.map(p=>[p,POL[p]||p]),S.settings.conflict_policy);
- $("skeep").checked=S.settings.keep_downloads}
+ $("skeep").checked=S.settings.keep_downloads;$("uurl").value=S.settings.update_url||"";$("usrc").textContent="Источник: "+S.update_source+" · установлена v"+S.version}
 async function act(m,p,b){try{S=await api(m,p,b);render();say("Готово","ok")}catch(e){say(e.message,"err")}}
 function startEdit(i){edit=i;const c=S.clouds[i];$("ftitle").textContent="Изменить облако";$("fname").value=c.name;$("furl").value=c.url;
  $("fsave").textContent="Сохранить";$("fcancel").hidden=false;render();$("fname").scrollIntoView({behavior:"smooth"})}
@@ -403,5 +445,20 @@ async function check(c,el){say("Проверяю ссылку…","",el);try{con
  say(r.ok?"Облако: "+r.provider+" · папок: "+r.folders+" · архивов: "+r.archives+(r.examples.length?" ("+r.examples.join(", ")+")":""):r.error,r.ok?"ok":"err",el)}catch(e){say(e.message,"err",el)}}
 $("fcheck").onclick=()=>check({name:$("fname").value,url:$("furl").value,cloud:$("ftype").value},"fmsg");
 $("ssave").onclick=()=>act("PUT","/api/settings",{firmware:$("sfw").value,conflict_policy:$("spol").value,keep_downloads:$("skeep").checked});
+$("bbuild").onclick=()=>{const pr=$("bproto").value,h=$("bhost").value.trim(),u=$("buser").value,pw=$("bpass").value;
+ let path=$("bpath").value.trim().replace(/^[/]+/,"").split("/").map(encodeURIComponent).join("/");
+ if(!h){say("Укажите адрес сервера","err");return}
+ if(pr=="smb"&&!path){say("Для SMB укажите шару (например games/ports)","err");return}
+ const cred=u?encodeURIComponent(u)+(pw?":"+encodeURIComponent(pw):"")+"@":"";
+ $("furl").value=pr+"://"+cred+h+($("bport").value.trim()?":"+$("bport").value.trim():"")+"/"+path;
+ $("ftype").value=pr;if(!$("fname").value)$("fname").value=pr.toUpperCase()+" "+h;$("furl").scrollIntoView({behavior:"smooth"});say("Ссылка подставлена — нажмите «Добавить» или «Проверить ссылку»","ok","fmsg")};
+$("ucheck").onclick=async()=>{say("Проверяю…","","umsg");$("uapply").hidden=true;
+ try{await api("PUT","/api/settings",{update_url:$("uurl").value});const r=await api("POST","/api/update",{});
+  if(!r.ok){say(r.error,"err","umsg");return}
+  if(r.newer){say("Доступна v"+r.latest+" (сейчас v"+r.current+"). "+(r.notes||""),"ok","umsg");$("uapply").hidden=false}
+  else say("Установлена последняя версия (v"+r.current+").","ok","umsg")}catch(e){say(e.message,"err","umsg")}};
+$("uapply").onclick=async()=>{say("Скачиваю и устанавливаю…","","umsg");$("uapply").hidden=true;
+ try{const r=await api("POST","/api/update",{apply:true});
+  say(r.ok?(r.applied?"Обновлено файлов: "+r.files+". Перезапустите приложение на консоли.":"Обновление не требуется."):r.error,r.ok?"ok":"err","umsg")}catch(e){say(e.message,"err","umsg")}};
 api("GET","/api/state").then(s=>{S=s;render()}).catch(e=>say(e.message,"err"));
 </script></body></html>"""

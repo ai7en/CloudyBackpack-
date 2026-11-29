@@ -50,23 +50,109 @@ def parse_version(v: str):
     return tuple(nums + [0] * (4 - len(nums)))
 
 
-def check(session, url: str = "") -> UpdateInfo:
-    url = (url or DEFAULT_URL).strip()
+_GH = re.compile(r"^(?:https?://github\.com/)?([\w.-]+)/([\w.-]+?)(?:\.git)?(?:/.*)?$")
+
+
+def github_repo(src: str):
+    """«owner/repo» или ссылка на репозиторий GitHub → (owner, repo); иначе None."""
+    src = (src or "").strip()
+    if src.startswith(("http://", "https://")) and "github.com/" not in src.split("/")[2] + "/":
+        return None
+    m = _GH.match(src)
+    if not m or src.startswith(("http://", "https://")) and not src.split("/")[2].endswith("github.com"):
+        return None
+    if m.group(2).lower().endswith(".json"):
+        return None
+    return m.group(1), m.group(2)
+
+
+def source_label(src: str) -> str:
+    gh = github_repo(src)
+    if gh:
+        return f"GitHub {gh[0]}/{gh[1]}"
+    return "репозиторий проекта (GitHub)" if not (src or "").strip() else (src or "").strip()
+
+
+def _get(session, url: str, **kw):
     try:
-        r = session.request("GET", url, timeout=(10, 30))
+        return session.request("GET", url, timeout=(10, 30), **kw)
     except requests.RequestException as e:
         raise NetworkError(f"Не удалось проверить обновления: {e}") from e
-    if r.status_code != 200:
-        raise UpdateError(f"Сервер обновлений ответил HTTP {r.status_code}.")
+
+
+def _info_from_json(j: dict, base_url: str) -> UpdateInfo:
     try:
-        j = r.json()
-        info = UpdateInfo(str(j["version"]), urllib.parse.urljoin(url, str(j.get("zip") or f"{PORT_DIR}.zip")),
+        info = UpdateInfo(str(j["version"]), urllib.parse.urljoin(base_url, str(j.get("zip") or f"{PORT_DIR}.zip")),
                           str(j.get("sha256") or "").lower(), str(j.get("notes") or ""))
-    except (ValueError, KeyError, TypeError) as e:
+    except (KeyError, TypeError) as e:
         raise UpdateError("Файл версии повреждён.") from e
     if not info.sha256:
         raise UpdateError("В файле версии нет контрольной суммы — обновление отклонено.")
     return info
+
+
+def _from_version_json(session, url: str) -> UpdateInfo:
+    r = _get(session, url)
+    if r.status_code != 200:
+        raise UpdateError(f"Сервер обновлений ответил HTTP {r.status_code}.")
+    try:
+        return _info_from_json(r.json(), url)
+    except ValueError as e:
+        raise UpdateError("Файл версии повреждён.") from e
+
+
+def _from_github_release(session, owner: str, repo: str) -> Optional[UpdateInfo]:
+    """Последний релиз GitHub с .zip-архивом приложения; None, если релизов/подходящего файла нет."""
+    r = _get(session, f"https://api.github.com/repos/{owner}/{repo}/releases/latest",
+             headers={"Accept": "application/vnd.github+json"})
+    if r.status_code != 200:
+        return None
+    try:
+        j = r.json()
+        assets = [a for a in j.get("assets", []) if str(a.get("name", "")).lower().endswith(".zip")]
+        assets.sort(key=lambda a: "cloudportinstaller" not in a["name"].lower())
+        if not assets:
+            return None
+        a = assets[0]
+        digest = str(a.get("digest") or "")
+        sha = digest.split(":", 1)[1].lower() if digest.lower().startswith("sha256:") else ""
+        if not sha:                                   # контрольная сумма отдельным файлом рядом с архивом
+            for side in j.get("assets", []):
+                n = str(side.get("name", "")).lower()
+                if n in (a["name"].lower() + ".sha256", "sha256sums.txt", "version.json"):
+                    t = _get(session, side["browser_download_url"])
+                    if t.status_code == 200:
+                        txt = t.text if hasattr(t, "text") else ""
+                        m = re.search(r"\b([0-9a-f]{64})\b", txt, re.I)
+                        if m:
+                            sha = m.group(1).lower()
+                            break
+        if not sha:
+            return None
+        return UpdateInfo(str(j.get("tag_name") or j.get("name") or ""), a["browser_download_url"], sha,
+                          str(j.get("body") or "")[:1500])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def check(session, url: str = "") -> UpdateInfo:
+    """Источник: пусто — release/VERSION.json в репозитории проекта; «owner/repo» или ссылка на репозиторий GitHub —
+    последний релиз (а если релизов нет — release/VERSION.json из ветки main); иной адрес — свой VERSION.json."""
+    src = (url or "").strip()
+    gh = github_repo(src) if src else None
+    if gh:
+        info = _from_github_release(session, *gh)
+        if info is not None and info.version:
+            return info
+        return _from_version_json(session, f"https://raw.githubusercontent.com/{gh[0]}/{gh[1]}/main/release/VERSION.json")
+    return _from_version_json(session, src or DEFAULT_URL)
+
+
+def run_update(session, info: UpdateInfo, backup_dir: Path, progress=lambda *_: None) -> List[str]:
+    """Применяет обновление к запущенному приложению (папка кода — рядом с этим пакетом, лаунчер — из PM_SCRIPT_PATH)."""
+    root = Path(__file__).resolve().parent.parent
+    script = os.environ.get("PM_SCRIPT_PATH")
+    return apply(session, info, root, backup_dir, Path(script) if script else None, progress)
 
 
 def _download(session, info: UpdateInfo, dest: Path, progress) -> None:

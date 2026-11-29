@@ -14,6 +14,7 @@ import requests
 
 from ..diagnostics import describe_network_error
 from ..httpfallback import default_session
+from ..urls import mask_url
 from ..errors import (CancelledError, InvalidLinkError, NetworkError, wrap_oserror)
 
 log = logging.getLogger("pm_installer.net")
@@ -98,7 +99,7 @@ class CloudProvider(ABC):
         try:
             r = self.session.request(method, url, **kw)
         except (requests.ConnectionError, requests.Timeout) as e:
-            log.warning("Сетевая ошибка %s %s: %r", method, url, e)
+            log.warning("Сетевая ошибка %s %s: %r", method, mask_url(url), e)
             raise NetworkError(describe_network_error(e, url)) from e
         except requests.RequestException as e:
             raise InvalidLinkError(f"Некорректная ссылка: {e}") from e

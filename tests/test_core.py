@@ -287,11 +287,12 @@ class TestProviders(unittest.TestCase):
         cases = {"https://disk.yandex.ru/d/abc": "yandex", "https://yadi.sk/d/abc": "yandex",
                  "https://drive.google.com/file/d/AbC_1-x/view?usp=sharing": "gdrive",
                  "https://cloud.mail.ru/public/aB3d/Ef5g": "mailru",
-                 "https://example.com/files/port.zip": "direct"}
+                 "https://example.com/files/port.zip": "direct",
+                 "ftp://u:p@host/ports": "ftp", "smb://host/share/ports": "smb"}
         for url, key in cases.items():
             self.assertEqual(get_provider(url).key, key, url)
         with self.assertRaises(InvalidLinkError):
-            get_provider("ftp://x/y")
+            get_provider("gopher://x/y")
         with self.assertRaises(InvalidLinkError):
             get_provider("  ")
 

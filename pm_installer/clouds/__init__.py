@@ -45,6 +45,6 @@ def get_provider(url: str, kind: str = "auto", session=None) -> CloudProvider:
 
 
 # Импорт после определения register(); direct — последним (запасной вариант для http(s)-ссылок)
-from . import yandex, gdrive, mailru, direct  # noqa: E402,F401
+from . import yandex, gdrive, mailru, ftp, smb, direct  # noqa: E402,F401
 
 __all__ = ["normalize_url", "CloudProvider", "RemoteFile", "RemoteDir", "register", "available_providers", "get_provider"]

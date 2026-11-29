@@ -165,3 +165,57 @@ class UpdaterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GithubSourceTests(unittest.TestCase):
+    API = "https://api.github.com/repos/o/r/releases/latest"
+    RAW = "https://raw.githubusercontent.com/o/r/main/release/VERSION.json"
+
+    class Resp(R):
+        text = ""
+
+        def __init__(self, body=b"", status=200):
+            super().__init__(body, status)
+            self.text = body.decode("utf-8", "replace")
+
+    def sess(self, routes):
+        return Sess({k: self.Resp(v if isinstance(v, bytes) else json.dumps(v).encode(), st)
+                     for k, (v, st) in routes.items()})
+
+    def test_github_repo_parsing(self):
+        self.assertEqual(updater.github_repo("o/r"), ("o", "r"))
+        self.assertEqual(updater.github_repo("https://github.com/o/r/releases"), ("o", "r"))
+        self.assertIsNone(updater.github_repo(""))
+        self.assertIsNone(updater.github_repo("https://example.com/a/VERSION.json"))
+        self.assertIsNone(updater.github_repo("release/VERSION.json"))
+        self.assertIn("GitHub o/r", updater.source_label("o/r"))
+
+    def test_latest_release_with_digest(self):
+        rel = {"tag_name": "v9.1.0", "body": "что нового",
+               "assets": [{"name": "notes.txt", "browser_download_url": "u0"},
+                          {"name": "cloudportinstaller.zip", "browser_download_url": "https://dl/x.zip",
+                           "digest": "sha256:" + "AB" * 32}]}
+        info = updater.check(self.sess({self.API: (rel, 200)}), "o/r")
+        self.assertEqual((info.version, info.zip_url, info.sha256, info.notes),
+                         ("v9.1.0", "https://dl/x.zip", "ab" * 32, "что нового"))
+        self.assertTrue(info.newer)
+
+    def test_release_checksum_from_side_file(self):
+        rel = {"tag_name": "9.1.0", "assets": [
+            {"name": "app.zip", "browser_download_url": "https://dl/app.zip"},
+            {"name": "app.zip.sha256", "browser_download_url": "https://dl/app.sha"}]}
+        s = self.sess({self.API: (rel, 200), "https://dl/app.sha": (("cd" * 32 + "  app.zip\n").encode(), 200)})
+        self.assertEqual(updater.check(s, "https://github.com/o/r").sha256, "cd" * 32)
+
+    def test_no_release_falls_back_to_main_version_json(self):
+        meta = {"version": "9.2.0", "zip": "cloudportinstaller.zip", "sha256": "e" * 64}
+        s = self.sess({self.API: ({"message": "Not Found"}, 404), self.RAW: (meta, 200)})
+        info = updater.check(s, "o/r")
+        self.assertEqual((info.version, info.zip_url),
+                         ("9.2.0", "https://raw.githubusercontent.com/o/r/main/release/cloudportinstaller.zip"))
+
+    def test_release_without_checksum_falls_back(self):
+        rel = {"tag_name": "1", "assets": [{"name": "app.zip", "browser_download_url": "https://dl/app.zip"}]}
+        meta = {"version": "9.3.0", "sha256": "f" * 64}
+        s = self.sess({self.API: (rel, 200), self.RAW: (meta, 200)})
+        self.assertEqual(updater.check(s, "o/r").version, "9.3.0")

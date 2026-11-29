@@ -18,6 +18,7 @@ from .errors import CancelledError, InstallerError
 from .firmware import describe_targets, detect, env_cfw_name
 from . import cache, updater
 from .httpfallback import default_session
+from .urls import mask_url
 from .web import WebServer
 from . import __version__
 from . import manager as mgr
@@ -332,12 +333,9 @@ class UpdateScreen(Screen):
             self.error, self.state = f"Непредвиденная ошибка: {e}", "error"
 
     def _apply(self, gui):
-        root = Path(__file__).resolve().parent.parent
-        script = os.environ.get("PM_SCRIPT_PATH")
         try:
-            files = updater.apply(default_session(), self.info, root, gui.store.home / "backup",
-                                  Path(script) if script else None,
-                                  lambda what, n: (setattr(self, "msg", what), setattr(self, "done_bytes", n)))
+            files = updater.run_update(default_session(), self.info, gui.store.home / "backup",
+                                       lambda what, n: (setattr(self, "msg", what), setattr(self, "done_bytes", n)))
             self.msg = f"Обновлено файлов: {len(files)}"
             self.state = "done"
         except InstallerError as e:
@@ -361,6 +359,7 @@ class UpdateScreen(Screen):
         gui.header("Обновление")
         y = 70
         gui.text(f"Установлена версия: {__version__}", 20, y)
+        gui.text(f"Источник: {updater.source_label(gui.settings.update_url)}", 20, y + 22, gui.f_s, DIM, maxw=W - 40)
         if self.state == "checking":
             gui.text("Проверяю наличие обновления…", 20, y + 40, color=DIM)
             gui.footer("")
@@ -663,7 +662,7 @@ class CloudsScreen(Screen):
             gui.push(CloudEditScreen(self.sel))
         elif act == "x" and self.sel < len(clouds):
             entry = clouds[self.sel]
-            gui.push(Confirm("Удалить облако?", [cloud_title(entry), entry["url"]],
+            gui.push(Confirm("Удалить облако?", [cloud_title(entry), mask_url(entry["url"])],
                              lambda i=self.sel: self._remove(gui, i)))
 
     def _remove(self, gui, idx):
@@ -684,7 +683,7 @@ class CloudsScreen(Screen):
                 return
             e = clouds[i]
             gui.text(cloud_title(e), x, y + 3, maxw=w)
-            gui.text(f"{self._type_label(e)} · {e['url']}", x, y + 29, gui.f_s, DIM, maxw=w)
+            gui.text(f"{self._type_label(e)} · {mask_url(e['url'])}", x, y + 29, gui.f_s, DIM, maxw=w)
         if not clouds:
             gui.text("Облаков пока нет. Добавьте ссылку на папку", 20, 62, gui.f_s, DIM)
         gui.list_view(n, self.sel, 84 if not clouds else 62, 56, item)
