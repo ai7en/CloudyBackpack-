@@ -1,6 +1,6 @@
 {
-  "version": "1.3.0",
+  "version": "1.3.1",
   "zip": "cloudportinstaller.zip",
-  "sha256": "31cb9e3c92f9f96c681afb838ac7740acb71a9531d45f3d23b976b17712a5627",
-  "notes": "SMB и FTP как источники портов, обновление приложения из GitHub (Releases или release/VERSION.json), веб-интерфейс: сборщик ссылок SMB/FTP и блок обновления."
+  "sha256": "79476e4e2df9be97a81313d95fd02b1ba940e96a80f4eb23e10692bc85528ede",
+  "notes": "Распаковка .7z с BCJ2 (7-Zip «Ультра» для exe): исправлена ошибка «BCJ2 и составные кодеры не поддерживается». SMB/FTP, обновление с GitHub, веб-интерфейс."
 }

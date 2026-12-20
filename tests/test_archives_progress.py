@@ -83,11 +83,11 @@ class SevenZipRouting(unittest.TestCase):
         self.assertTrue(os.access(self.tmp / "o/Game.sh", os.X_OK))
 
     def test_unsupported_method_falls_back_to_cli_then_reports(self):
-        with mock.patch.object(SZ, "_build_pipeline", side_effect=SZ.FeatureNotSupported("метод")), \
+        with mock.patch.object(SZ, "_build_graph", side_effect=SZ.FeatureNotSupported("метод")), \
                 mock.patch.object(A, "_run_cli", return_value=False):
             with self.assertRaises(UnsupportedArchiveError):
                 A.extract(self.arc, self.tmp / "o")
-        with mock.patch.object(SZ, "_build_pipeline", side_effect=SZ.FeatureNotSupported("метод")), \
+        with mock.patch.object(SZ, "_build_graph", side_effect=SZ.FeatureNotSupported("метод")), \
                 mock.patch.object(A, "_run_cli", return_value=True) as cli:
             A.extract(self.arc, self.tmp / "o2")
             self.assertTrue(cli.called)

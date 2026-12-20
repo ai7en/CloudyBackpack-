@@ -9,6 +9,7 @@ import array
 import bz2
 import logging
 import os
+import re
 import stat
 import struct
 import sys
@@ -416,31 +417,112 @@ def _simple_stream(chunks: Iterator[bytes], dec, flush=True) -> Iterator[bytes]:
         raise _bad(f"ошибка распаковки: {e}") from e
 
 
-def _decode_chain(folder: _Folder) -> List[_Coder]:
-    """Кодеры в порядке декодирования: от упакованного потока к результату."""
-    if any(c.nin != 1 or c.nout != 1 for c in folder.coders):
-        raise FeatureNotSupported("Этот вариант .7z (BCJ2 и составные кодеры) не поддерживается.")
-    if len(folder.packed) != 1:
-        raise FeatureNotSupported("Этот вариант .7z (несколько упакованных потоков) не поддерживается.")
-    by_out = {o: i for i, o in folder.binds}
-    cur = folder.packed[0]               # индекс входа == индекс кодера (по одному входу на кодер)
-    order, seen = [], set()
-    while True:
-        if cur in seen or cur >= len(folder.coders):
-            raise _bad("цепочка кодеров")
-        seen.add(cur)
-        order.append(folder.coders[cur])
-        if cur not in by_out:
-            break
-        cur = by_out[cur]
-    if len(order) != len(folder.coders):
-        raise _bad("не все кодеры задействованы")
-    return order
+_BCJ2_ID = b"\x03\x03\x01\x1b"
+_J_RX = re.compile(b"[\xe8\xe9]|\x0f[\x80-\x8f]")
 
 
-def _build_pipeline(folder: _Folder, packed: Iterator[bytes]) -> Iterator[bytes]:
-    order = _decode_chain(folder)
-    stream = packed
+class _Pull:
+    """Побайтное чтение из итератора кусков (для вторичных потоков BCJ2)."""
+
+    def __init__(self, chunks: Iterator[bytes]):
+        self.it, self.buf, self.pos = iter(chunks), b"", 0
+
+    def take(self, n: int) -> bytes:
+        out = b""
+        while len(out) < n:
+            if self.pos >= len(self.buf):
+                self.buf, self.pos = next(self.it, b""), 0
+                if not self.buf:
+                    raise _bad("поток BCJ2 оборван")
+            k = min(n - len(out), len(self.buf) - self.pos)
+            out += self.buf[self.pos:self.pos + k]
+            self.pos += k
+        return out
+
+    def byte(self) -> int:
+        if self.pos >= len(self.buf):
+            self.buf, self.pos = next(self.it, b""), 0
+            if not self.buf:
+                raise _bad("поток BCJ2 оборван")
+        b = self.buf[self.pos]
+        self.pos += 1
+        return b
+
+
+def _bcj2_stream(main: Iterator[bytes], call: Iterator[bytes], jump: Iterator[bytes], rc: Iterator[bytes],
+                 total: int) -> Iterator[bytes]:
+    """Декодер BCJ2 (метод 0303011B): основной поток + адреса CALL/JMP + арифметический поток флагов."""
+    call_p, jump_p, rc_p = _Pull(call), _Pull(jump), _Pull(rc)
+    probs = [1024] * 258
+    code = 0
+    for _ in range(5):
+        code = ((code << 8) | rc_p.byte()) & 0xFFFFFFFF
+    rng = 0xFFFFFFFF
+    prev = 0
+    done = 0
+    for data in main:
+        pos, n = 0, len(data)
+        while pos < n and done < total:
+            # первая позиция: J определяется по предыдущему байту, остальные — по регулярному выражению
+            b0 = data[pos]
+            if (b0 & 0xFE) == 0xE8 or (prev == 0x0F and (b0 & 0xF0) == 0x80):
+                j = pos
+            else:
+                m = _J_RX.search(data, pos)
+                j = (m.end() - 1) if m else -1
+            if j < 0:
+                chunk = data[pos:]
+                if done + len(chunk) > total:
+                    chunk = chunk[:total - done]
+                done += len(chunk)
+                yield chunk
+                prev = data[n - 1]
+                pos = n
+                break
+            chunk = data[pos:j + 1]
+            if done + len(chunk) > total:
+                chunk = chunk[:total - done]
+            done += len(chunk)
+            yield chunk
+            b = data[j]
+            before = data[j - 1] if j > pos else prev
+            pos = j + 1
+            if done >= total:
+                return
+            idx = before if b == 0xE8 else (256 if b == 0xE9 else 257)
+            p = probs[idx]
+            bound = (rng >> 11) * p
+            if code < bound:
+                rng = bound
+                probs[idx] = p + ((2048 - p) >> 5)
+                bit = 0
+            else:
+                rng -= bound
+                code -= bound
+                probs[idx] = p - (p >> 5)
+                bit = 1
+            if rng < 0x1000000:
+                rng = (rng << 8) & 0xFFFFFFFF
+                code = ((code << 8) | rc_p.byte()) & 0xFFFFFFFF
+            if bit:
+                src = int.from_bytes((call_p if b == 0xE8 else jump_p).take(4), "big")
+                dest = (src - (done + 4)) & 0xFFFFFFFF
+                out = dest.to_bytes(4, "little")
+                if done + 4 > total:
+                    out = out[:total - done]
+                done += len(out)
+                yield out
+                prev = dest >> 24
+            else:
+                prev = b
+        if done >= total:
+            return
+    if done < total:
+        raise _bad("основной поток BCJ2 оборван")
+
+
+def _apply_coders(order: List[_Coder], stream: Iterator[bytes]) -> Iterator[bytes]:
+    """Цепочка одновходовых кодеров (в порядке декодирования) поверх потока."""
     i = 0
     while i < len(order):
         c = order[i]
@@ -476,23 +558,82 @@ def _build_pipeline(folder: _Folder, packed: Iterator[bytes]) -> Iterator[bytes]
     return stream
 
 
+def _build_graph(folder: _Folder, raw: List[Iterator[bytes]]) -> Iterator[bytes]:
+    """Собирает конвейер папки по графу кодеров; raw[j] — j-й упакованный поток папки."""
+    if any(c.nout != 1 for c in folder.coders):
+        raise FeatureNotSupported("Этот вариант .7z (кодеры с несколькими выходами) не поддерживается.")
+    if len(raw) != len(folder.packed):
+        raise _bad("число упакованных потоков")
+    in_start, acc = [], 0
+    for c in folder.coders:
+        in_start.append(acc)
+        acc += c.nin
+    out_owner = {k: k for k in range(len(folder.coders))}          # nout == 1 → выход k принадлежит кодеру k
+    bind_by_in = dict(folder.binds)
+    packed_idx = {inp: j for j, inp in enumerate(folder.packed)}
+    used: set = set()
+
+    def input_stream(inp: int) -> Iterator[bytes]:
+        if inp in packed_idx:
+            j = packed_idx[inp]
+            if j in used:
+                raise _bad("упакованный поток использован дважды")
+            used.add(j)
+            return raw[j]
+        if inp not in bind_by_in:
+            raise _bad("вход кодера ни к чему не привязан")
+        return coder_stream(out_owner[bind_by_in[inp]])
+
+    def coder_stream(k: int, depth: int = 0) -> Iterator[bytes]:
+        if depth > len(folder.coders):
+            raise _bad("цикл в цепочке кодеров")
+        c = folder.coders[k]
+        if c.cid == _BCJ2_ID:
+            if c.nin != 4:
+                raise _bad("BCJ2: число входов")
+            return _bcj2_stream(*[input_stream(in_start[k] + i) for i in range(4)], folder.unpack_sizes[k])
+        if c.nin != 1:
+            raise FeatureNotSupported(f"Метод сжатия в .7z не поддерживается (код {c.cid.hex()}).")
+        chain = [c]                       # поднимаемся вверх по одновходовым кодерам до источника
+        cur = k
+        while True:
+            inp = in_start[cur]
+            if inp in packed_idx or inp not in bind_by_in:
+                src = input_stream(inp)
+                break
+            nxt = out_owner[bind_by_in[inp]]
+            if folder.coders[nxt].nin != 1 or folder.coders[nxt].cid == _BCJ2_ID:
+                src = input_stream(inp)
+                break
+            chain.append(folder.coders[nxt])
+            cur = nxt
+            if len(chain) > len(folder.coders):
+                raise _bad("цикл в цепочке кодеров")
+        return _apply_coders(list(reversed(chain)), src)
+
+    result = coder_stream(out_owner[folder.final_out()])
+    if len(used) != len(raw):
+        raise _bad("не все упакованные потоки задействованы")
+    return result
+
+
 def _folder_stream(f, st: _Streams, folder: _Folder, base: int) -> Iterator[bytes]:
     """Распакованные байты одной папки (folder); читает упакованные данные из открытого файла."""
-    offs = base + st.pack_pos + sum(st.pack_sizes[:folder.first_pack])
-    size = st.pack_sizes[folder.first_pack]
-
-    def packed():
-        f.seek(offs)
-        left = size
+    def packed(j: int):
+        offs = base + st.pack_pos + sum(st.pack_sizes[:folder.first_pack + j])
+        size = st.pack_sizes[folder.first_pack + j]
+        pos, left = offs, size
         while left > 0:
+            f.seek(pos)                   # потоков несколько, а файл один — позицию помним сами
             chunk = f.read(min(_PACK_CHUNK, left))
             if not chunk:
                 raise _bad("файл оборван")
+            pos += len(chunk)
             left -= len(chunk)
             yield chunk
     total = folder.size
     got = 0
-    for out in _build_pipeline(folder, packed()):
+    for out in _build_graph(folder, [packed(j) for j in range(len(folder.packed))]):
         if got + len(out) > total:
             out = out[:total - got]
         got += len(out)

@@ -48,6 +48,86 @@ def _compress(data: bytes, method: str, bcj=None):
     raise ValueError(method)
 
 
+def bcj2_encode(data: bytes):
+    """Кодировщик BCJ2 (формат 7-Zip 9.20) → (main, call, jump, rc). Конвертирует CALL/JMP, чей абсолютный адрес < len(data)."""
+    M = 0xFFFFFFFF
+    main, call, jump, rc = bytearray(), bytearray(), bytearray(), bytearray()
+    st = {"low": 0, "range": M, "cache": 0, "size": 1}
+    probs = [1024] * 258
+
+    def shift_low():
+        if st["low"] < 0xFF000000 or st["low"] > M:
+            carry, temp = st["low"] >> 32, st["cache"]
+            while True:
+                rc.append((temp + carry) & 0xFF)
+                temp = 0xFF
+                st["size"] -= 1
+                if st["size"] == 0:
+                    break
+            st["cache"] = (st["low"] >> 24) & 0xFF
+        st["size"] += 1
+        st["low"] = (st["low"] & 0xFFFFFF) << 8
+
+    def bit(idx, b):
+        p = probs[idx]
+        bound = (st["range"] >> 11) * p
+        if b == 0:
+            st["range"] = bound
+            probs[idx] = p + ((2048 - p) >> 5)
+        else:
+            st["low"] += bound
+            st["range"] -= bound
+            probs[idx] = p - (p >> 5)
+        while st["range"] < 1 << 24:
+            st["range"] = (st["range"] << 8) & M
+            shift_low()
+    n, i, prev = len(data), 0, 0
+    while i < n:
+        b = data[i]
+        main.append(b)
+        i += 1
+        if not ((b & 0xFE) == 0xE8 or (prev == 0x0F and (b & 0xF0) == 0x80)):
+            prev = b
+            continue
+        if i == n:
+            break                                    # J — последний байт: декодер бит не читает
+        idx = prev if b == 0xE8 else (256 if b == 0xE9 else 257)
+        absd = None
+        if i + 4 <= n:
+            absd = (int.from_bytes(data[i:i + 4], "little") + i + 4) & M
+            if absd >= n:
+                absd = None
+        if absd is None:
+            bit(idx, 0)
+            prev = b
+        else:
+            bit(idx, 1)
+            (call if b == 0xE8 else jump).extend(absd.to_bytes(4, "big"))
+            prev = data[i + 3]
+            i += 4
+    for _ in range(5):
+        shift_low()
+    return bytes(main), bytes(call), bytes(jump), bytes(rc)
+
+
+def _bcj2_folder(raw: bytes):
+    """-> (упакованные потоки, описание папки, размеры выходов) для раскладки 7-Zip: BCJ2 + 3×LZMA + сырой rc."""
+    main, call, jump, rc = bcj2_encode(raw)
+    lz = []
+    for part in (main, call, jump):
+        packed, coders = _compress(part, "lzma")
+        lz.append((packed, coders[0]))
+    out = bytearray(num(4))
+    out += bytes([4 | 0x10]) + b"\x03\x03\x01\x1b" + num(4) + num(1)
+    for _, (cid, props) in lz:
+        out += bytes([len(cid) | 0x20]) + cid + num(len(props)) + props
+    for i in range(3):
+        out += num(i) + num(i + 1)                     # вход BCJ2 i ← выход кодера i+1
+    for j in (4, 5, 6, 3):                              # упакованные: 3×LZMA и сырой поток rc
+        out += num(j)
+    return [lz[0][0], lz[1][0], lz[2][0], rc], bytes(out), [len(raw), len(main), len(call), len(jump)]
+
+
 def _folder_bytes(coders):
     out = bytearray(num(len(coders)))
     for cid, props in coders:
@@ -70,6 +150,13 @@ def build(items, folders=None, method="lzma2", bcj=None, encode_header=False, ba
     packed_all, folder_defs, folder_sizes, pack_sizes = b"", [], [], []
     for grp in folders:
         raw = b"".join(streams[i].data for i in grp)
+        if method == "bcj2":
+            parts, fdef, sizes = _bcj2_folder(raw)
+            packed_all += b"".join(parts)
+            pack_sizes += [len(x) for x in parts]
+            folder_defs.append(fdef)
+            folder_sizes.append(sizes)
+            continue
         packed, coders = _compress(raw, method, bcj)
         packed_all += packed
         pack_sizes.append(len(packed))
@@ -79,7 +166,7 @@ def build(items, folders=None, method="lzma2", bcj=None, encode_header=False, ba
     h = bytearray([1])
     if folders:
         h.append(4)
-        h += bytes([6]) + num(0) + num(len(folders)) + bytes([9]) + b"".join(num(s) for s in pack_sizes) + b"\x00"
+        h += bytes([6]) + num(0) + num(len(pack_sizes)) + bytes([9]) + b"".join(num(s) for s in pack_sizes) + b"\x00"
         h += bytes([7, 0xB]) + num(len(folders)) + b"\x00" + b"".join(folder_defs)
         h.append(0xC)
         for sizes in folder_sizes:

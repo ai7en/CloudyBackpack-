@@ -80,6 +80,42 @@ class Extract(Base):
     def test_bcj_x86_chain(self):
         self.run_case(bcj=(lzma.FILTER_X86, b"\x04"))
 
+    def test_bcj2_four_streams(self):
+        self.run_case(method="bcj2")
+        self.run_case(method="bcj2", folders=[[0], [1], [2, 3]])
+
+    def test_bcj2_x86_like_data_roundtrip(self):
+        rnd = random.Random(7)
+        n = 300000
+        buf = bytearray(rnd.randrange(256) for _ in range(n))
+        for _ in range(4000):                       # настоящие CALL/JMP/Jcc с адресами внутри файла
+            i = rnd.randrange(0, n - 8)
+            op = rnd.choice([b"\xe8", b"\xe9", b"\x0f\x85", b"\x0f\x8f"])
+            target = rnd.randrange(0, n)
+            buf[i:i + len(op)] = op
+            j = i + len(op)
+            buf[j:j + 4] = ((target - (j + 4)) & 0xFFFFFFFF).to_bytes(4, "little")
+        buf[-1] = 0xE8                              # J-байт в самом конце
+        buf[-6:-4] = b"\x0f\x85"                    # Jcc у конца: меньше 4 байт после
+        data = bytes(buf)
+        main, call, jump, rc = W.bcj2_encode(data)
+        self.assertTrue(len(call) > 100 and len(jump) > 100, "в тесте есть конвертированные переходы")
+        items = [W.Item("prog.bin", data), W.Item("tail.bin", b"\xe8\xe8\xe8"), W.Item("x.txt", b"hello")]
+        p = self.tmp / "b.7z"
+        p.write_bytes(W.build(items, method="bcj2"))
+        out = self.tmp / "o"
+        SZ.extract_7z(p, out)
+        self.assertEqual((out / "prog.bin").read_bytes(), data)
+        self.assertEqual((out / "tail.bin").read_bytes(), b"\xe8\xe8\xe8")
+        self.assertEqual((out / "x.txt").read_bytes(), b"hello")
+
+    def test_bcj2_broken_stream_is_reported(self):
+        raw = W.build([W.Item("a.bin", b"\xe8" * 5000 + b"x" * 5000)], method="bcj2")
+        p = self.tmp / "c.7z"
+        p.write_bytes(raw[:-60] + b"\0" * 60)         # портим заголовок/хвост
+        with self.assertRaises(Exception):
+            SZ.extract_7z(p, self.tmp / "o2")
+
     def test_bcj_arm_old_id(self):
         self.run_case(bcj=(lzma.FILTER_ARM, b"\x03\x03\x05\x01"))
 
